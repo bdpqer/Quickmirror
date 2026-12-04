@@ -1,0 +1,23 @@
+# Build outputs
+/replica/build/
+/replica/__pycache__/
+/replica/*.spec
+/*.exe
+
+# Legacy duplicate runtime copies
+/replica/assets/AdbWinApi.dll
+/replica/assets/AdbWinUsbApi.dll
+/replica/assets/adb.exe
+/replica/assets/scrcpy-server
+
+# Local runtime data
+/QuickMirror_Data/
+/replica/data/
+/_installed/
+
+# Workspace metadata
+/.workbuddy/
+
+# Python
+__pycache__/
+*.py[cod]
