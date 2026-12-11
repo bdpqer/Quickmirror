@@ -6,7 +6,7 @@
 
 **A compact Windows screen-mirroring client powered by scrcpy and ADB.**
 
-USB and Wi-Fi mirroring · LAN device discovery · Brightness control · File transfer · APK installation
+USB and Wi-Fi mirroring · LAN device discovery · Brightness control · File and folder transfer · APK installation
 
 </div>
 
@@ -22,7 +22,7 @@ The distributed release is a **single executable** with scrcpy 5.0.1 and ADB emb
 - **Wi-Fi mirroring** with LAN scanning and manual IP connection
 - **Double-click to mirror** directly from the device list
 - **Brightness control** for the connected device
-- **File transfer** to `/sdcard/Download`
+- **File and folder transfer** to `/sdcard/Download`, with recursive folders, progress and cancellation
 - **APK installation**, including signature-conflict recovery
 - **Screenshots and keyboard input**
 - **Compact blue interface** with device battery, Android version, and connection status
@@ -70,6 +70,15 @@ Current version: **6.0.0.2**
 5. Double-click the device card to start mirroring.
 
 The application scans the local subnet for devices with the ADB TCP port open. Firewall settings and network isolation may prevent discovery on some networks.
+
+### Send files or folders
+
+1. Open the **Shortcuts** tab.
+2. Click **Select File** or **Select Folder**.
+3. Adjust the remote directory if needed. The default is `/sdcard/Download`.
+4. Click **Send**.
+
+When sending a folder, it is copied to `/sdcard/Download/<folder name>` with its subdirectories preserved. If that folder already exists, you can merge and overwrite, create a timestamped folder, or cancel. Transfer progress is shown below the remote directory field, and **Cancel** stops an active transfer.
 
 ## Build from Source
 

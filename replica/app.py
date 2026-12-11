@@ -90,6 +90,82 @@ def adb(args, serial=None, timeout=20):
     return run_cmd(cmd, timeout=timeout)
 
 
+def shell_quote(value):
+    """将路径转义为 Android sh 可安全使用的单引号参数。"""
+    text = str(value).replace("'", "'\\''")
+    return f"'{text}'"
+
+
+def remote_join(base, *parts):
+    """拼接 Android 路径，避免产生重复斜杠。"""
+    result = str(base).rstrip("/") or "/"
+    for part in parts:
+        result = result.rstrip("/") + "/" + str(part).lstrip("/")
+    return result
+
+
+def cancelable_cmd(args, cancel_event, timeout=300):
+    """可取消、带超时的命令执行；输出从 stdout/stderr 合并。"""
+    cmd = [str(a) for a in args]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=no_window_flags(),
+        )
+    except Exception as e:
+        return -1, str(e), None
+    chunks = []
+    started = time.monotonic()
+
+    def drain(stream):
+        while True:
+            line = stream.readline()
+            if not line:
+                break
+            chunks.append(line)
+
+    readers = [threading.Thread(target=drain, args=(s,), daemon=True)
+               for s in (proc.stdout, proc.stderr) if s is not None]
+    for reader in readers:
+        reader.start()
+    while proc.poll() is None:
+        if cancel_event.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            for reader in readers:
+                reader.join(timeout=2)
+            return -2, "传输已取消", proc
+        if timeout and time.monotonic() - started > timeout:
+            proc.kill()
+            for reader in readers:
+                reader.join(timeout=2)
+            return -1, f"命令超时（{timeout} 秒）", proc
+        time.sleep(0.1)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    for reader in readers:
+        reader.join(timeout=2)
+    return proc.returncode, "".join(chunks).strip(), proc
+
+
+def adb_cancelable(args, serial, cancel_event, timeout=300):
+    cmd = [str(ADB_EXE)]
+    if serial:
+        cmd += ["-s", serial]
+    cmd += [str(a) for a in args]
+    return cancelable_cmd(cmd, cancel_event, timeout=timeout)
+
+
 def get_device_resolution(serial, timeout=5):
     """读取设备显示分辨率，失败时使用常见的 1080x2400。"""
     try:
@@ -220,6 +296,8 @@ class App(tk.Tk):
         self.mirror_proc = None
         self.msg_queue = queue.Queue()
         self.refreshing = False
+        self.transfer_cancel = threading.Event()
+        self.transfer_proc = None
         self.title(f"{APP_TITLE} {APP_VERSION}")
         # 紧凑布局：默认 900x610，小屏自动缩小并居中
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
@@ -578,14 +656,28 @@ class App(tk.Tk):
         self.file_var = tk.StringVar()
         self.file_entry = ttk.Entry(row, textvariable=self.file_var)
         self.file_entry.pack(side="left", fill="x", expand=True, ipady=4)
-        ttk.Button(row, text="选择文件", command=self.choose_file, width=10).pack(side="left", padx=6)
-        ttk.Button(row, text="发送文件", style="Accent.TButton",
-                   command=self.send_file, width=10).pack(side="left")
+        ttk.Button(row, text="选择文件", command=self.choose_file, width=9).pack(side="left", padx=(6, 4))
+        ttk.Button(row, text="选择文件夹", command=self.choose_folder, width=9).pack(side="left", padx=4)
+        ttk.Button(row, text="发送", style="Accent.TButton",
+                   command=self.send_file, width=7).pack(side="left", padx=(4, 0))
         row2 = ttk.Frame(card2, style="Card.TFrame")
         row2.pack(fill="x", padx=16, pady=(0, 8))
         tk.Label(row2, text="接收目录:", bg=CARD, fg=FG_DIM, font=(FONT, 10)).pack(side="left")
         self.recv_dir_var = tk.StringVar(value=self.cfg.get("recv_dir", "/sdcard/Download"))
         ttk.Entry(row2, textvariable=self.recv_dir_var, width=30).pack(side="left", padx=6)
+
+        progress_row = ttk.Frame(card2, style="Card.TFrame")
+        progress_row.pack(fill="x", padx=16, pady=(0, 8))
+        self.transfer_status_var = tk.StringVar(value="传输就绪")
+        self.transfer_progress_var = tk.IntVar(value=0)
+        tk.Label(progress_row, textvariable=self.transfer_status_var, bg=CARD,
+                 fg=FG_DIM, font=(FONT, 9), anchor="w").pack(side="left", fill="x", expand=True)
+        ttk.Progressbar(progress_row, mode="determinate", length=140, maximum=100,
+                        variable=self.transfer_progress_var).pack(side="left", padx=6)
+        self.transfer_cancel_btn = ttk.Button(progress_row, text="取消",
+                                              command=self.cancel_transfer,
+                                              state="disabled", width=6)
+        self.transfer_cancel_btn.pack(side="left")
 
         card3 = ttk.Frame(p, style="Card.TFrame")
         card3.pack(fill="x", padx=20, pady=(0, 16), ipadx=8, ipady=12)
@@ -1038,27 +1130,173 @@ class App(tk.Tk):
             self.file_var.set(path)
             self.set_status(f"已选择文件: {Path(path).name}")
 
+    def choose_folder(self):
+        path = filedialog.askdirectory(title="选择要发送到手机的文件夹", parent=self)
+        if path:
+            self.file_var.set(path)
+            self.set_status(f"已选择文件夹: {Path(path).name}")
+
+    def _begin_transfer(self, label):
+        self.transfer_cancel.clear()
+        self.transfer_proc = None
+        self.transfer_progress_var.set(0)
+        self.transfer_status_var.set(label)
+        self.transfer_cancel_btn.configure(state="normal")
+
+    def _remote_exists(self, serial, path):
+        code, _ = adb(["shell", "test", "-e", shell_quote(path)],
+                      serial=serial, timeout=15)
+        return code == 0
+
+    def _folder_target(self, serial, remote_dir, folder_name):
+        target = remote_join(remote_dir, folder_name)
+        if not self._remote_exists(serial, target):
+            return target
+        answer = messagebox.askyesnocancel(
+            "目标已存在",
+            "手机上已存在同名文件夹：\n\n"
+            f"{target}\n\n"
+            "是：合并到现有文件夹并覆盖同名文件\n"
+            "否：使用带时间戳的新文件夹\n"
+            "取消：不发送",
+            parent=self)
+        if answer is None:
+            return None
+        if answer:
+            return target
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        candidate = remote_join(remote_dir, f"{folder_name}_{stamp}")
+        index = 1
+        while self._remote_exists(serial, candidate) and index < 100:
+            candidate = remote_join(remote_dir, f"{folder_name}_{stamp}_{index}")
+            index += 1
+        return candidate
+
     def send_file(self):
         if not self.require_device():
             return
-        local = self.file_var.get().strip().strip('"')
-        if not local or not Path(local).exists():
-            messagebox.showwarning("提示", "请先选择要发送的文件", parent=self)
+        local_value = self.file_var.get().strip().strip('"')
+        if not local_value:
+            messagebox.showwarning("提示", "请先选择要发送的文件或文件夹", parent=self)
+            return
+        source = Path(local_value)
+        if not source.exists():
+            messagebox.showwarning("提示", "所选文件或文件夹不存在", parent=self)
             return
         remote_dir = self.recv_dir_var.get().strip().strip('"') or "/sdcard/Download"
         self.cfg["recv_dir"] = remote_dir
         save_config(self.cfg)
         serial = self.selected["serial"]
-        name = Path(local).name
+        if source.is_dir():
+            self._send_folder(source, serial, remote_dir)
+        else:
+            self._send_single_file(source, serial, remote_dir)
+
+    def _send_single_file(self, source, serial, remote_dir):
+        name = source.name
+        destination = remote_join(remote_dir, name)
+        self._begin_transfer(f"正在发送 {name}")
         self.set_status(f"正在发送 {name} ...")
+
         def worker():
-            # 确保目标目录存在
-            adb(["shell", "mkdir", "-p", remote_dir], serial=serial, timeout=20)
-            code, out = adb(["push", local, f"{remote_dir}/{name}"],
-                            serial=serial, timeout=300)
-            ok = code == 0 and ("pushed" in out.lower() or "file pushed" in out.lower())
-            self.msg_queue.put(("file_sent", (ok, name, remote_dir, out)))
+            code, out = adb(["shell", "mkdir", "-p", shell_quote(remote_dir)],
+                            serial=serial, timeout=20)
+            if code != 0:
+                self.msg_queue.put(("file_sent", (False, name, remote_dir, out)))
+                return
+            size = source.stat().st_size
+            timeout = max(300, min(7200, int(size / 512000) + 120))
+            code, out, proc = adb_cancelable(
+                ["push", str(source), destination], serial, self.transfer_cancel, timeout)
+            self.transfer_proc = proc
+            self.msg_queue.put(("file_sent", (code == 0, name, destination, out)))
+
         threading.Thread(target=worker, daemon=True).start()
+
+    def _send_folder(self, source, serial, remote_dir):
+        target = self._folder_target(serial, remote_dir, source.name)
+        if not target:
+            self.set_status("已取消发送")
+            return
+        self._begin_transfer("正在统计文件夹内容...")
+        self.set_status(f"正在发送文件夹 {source.name} ...")
+
+        def worker():
+            try:
+                directories = []
+                files = []
+                for root, dir_names, file_names in os.walk(source, followlinks=False):
+                    current = Path(root)
+                    visible_dirs = []
+                    for d in dir_names:
+                        item = current / d
+                        if item.is_symlink():
+                            continue
+                        visible_dirs.append(d)
+                        directories.append(item.relative_to(source).as_posix())
+                    dir_names[:] = visible_dirs
+                    for f in file_names:
+                        item = current / f
+                        if item.is_file() and not item.is_symlink():
+                            files.append(item)
+            except Exception as e:
+                self.msg_queue.put(("file_sent", (False, source.name, target, str(e))))
+                return
+
+            total_size = 0
+            for item in files:
+                try:
+                    total_size += item.stat().st_size
+                except OSError:
+                    pass
+            timeout = max(300, min(7200, int(total_size / 512000) + 120 * len(files)))
+            self.msg_queue.put(("transfer_progress",
+                                (0, total_size, 0, len(files), "正在创建目录...")))
+
+            mkdir_args = ["shell", "mkdir", "-p", shell_quote(target)]
+            for rel in directories:
+                mkdir_args.append(shell_quote(remote_join(target, rel)))
+            code, out = adb(mkdir_args, serial=serial, timeout=60)
+            if code != 0:
+                self.msg_queue.put(("file_sent", (False, source.name, target, out)))
+                return
+
+            done_size = 0
+            done_count = 0
+            for item in files:
+                if self.transfer_cancel.is_set():
+                    self.msg_queue.put(("file_sent", (False, source.name, target, "传输已取消")))
+                    return
+                rel = item.relative_to(source).as_posix()
+                destination = remote_join(target, rel)
+                code, out, proc = adb_cancelable(
+                    ["push", str(item), destination], serial, self.transfer_cancel, timeout)
+                self.transfer_proc = proc
+                if code == -2:
+                    self.msg_queue.put(("file_sent", (False, source.name, target, "传输已取消")))
+                    return
+                if code != 0:
+                    detail = f"{rel}:\n{out}"
+                    self.msg_queue.put(("file_sent", (False, source.name, target, detail)))
+                    return
+                done_count += 1
+                try:
+                    done_size += item.stat().st_size
+                except OSError:
+                    pass
+                self.msg_queue.put(("transfer_progress",
+                                    (done_size, total_size, done_count, len(files),
+                                     f"正在发送 {rel}")))
+            self.msg_queue.put(("transfer_progress",
+                                (total_size, total_size, len(files), len(files), "传输完成")))
+            self.msg_queue.put(("file_sent", (True, source.name, target, "")))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def cancel_transfer(self):
+        self.transfer_cancel.set()
+        self.transfer_status_var.set("正在取消传输...")
+        self.set_status("正在取消传输...")
 
     def screenshot(self):
         if not self.require_device():
@@ -1351,16 +1589,36 @@ class App(tk.Tk):
                     self.set_status(msg if code == 0 else f"{msg}（失败）")
                 elif kind == "brightness_done":
                     self.set_status(data)
-                elif kind == "file_sent":
-                    ok, name, remote_dir, out = data
-                    if ok:
-                        self.set_status(f"已发送 {name} → {remote_dir}")
-                        messagebox.showinfo("发送成功",
-                                            f"文件已发送到手机:\n{remote_dir}/{name}", parent=self)
+                elif kind == "transfer_progress":
+                    done, total, count, total_count, label = data
+                    percent = int(done * 100 / total) if total else (100 if count else 0)
+                    self.transfer_progress_var.set(max(0, min(100, percent)))
+                    if total:
+                        size_text = (f"{done / 1048576:.1f}/{total / 1048576:.1f} MB · "
+                                     f"{count}/{total_count} 个文件")
                     else:
-                        self.set_status(f"发送失败: {name}")
-                        messagebox.showerror("发送失败",
-                                             f"文件发送失败:\n{out[:600]}", parent=self)
+                        size_text = f"{count}/{total_count} 个空目录"
+                    self.transfer_status_var.set(f"{label} · {size_text}")
+                elif kind == "file_sent":
+                    ok, name, destination, out = data
+                    self.transfer_cancel_btn.configure(state="disabled")
+                    self.transfer_proc = None
+                    if ok:
+                        self.transfer_progress_var.set(100)
+                        self.transfer_status_var.set(f"已发送 {name}")
+                        self.set_status(f"已发送 {name} → {destination}")
+                        messagebox.showinfo("发送成功",
+                                            f"已发送到手机:\n{destination}", parent=self)
+                    else:
+                        self.transfer_progress_var.set(0)
+                        if out == "传输已取消":
+                            self.transfer_status_var.set("传输已取消")
+                            self.set_status("传输已取消")
+                        else:
+                            self.transfer_status_var.set("发送失败")
+                            self.set_status(f"发送失败: {name}")
+                            messagebox.showerror("发送失败",
+                                                 f"发送失败:\n{out[:600]}", parent=self)
                 elif kind == "status":
                     self.set_status(data)
                 elif kind == "install_conflict":
